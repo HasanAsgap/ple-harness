@@ -1,0 +1,6 @@
+# Pinned runtime dependencies for ple-harness (Python 3.12).
+# Versions resolved 2026-12-07 against PyPI; re-pin deliberately, never float.
+websockets==17.4
+openai==3.65.0
+httpx==0.29.0
+pyyaml==6.0.4
