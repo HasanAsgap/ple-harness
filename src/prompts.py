@@ -108,3 +108,27 @@ and open items. Drop: repeated tool outputs, chatter, and dead ends that
 were abandoned. Do not invent numbers, files, or decisions that are not
 in the turns. Keep it under 1500 words.
 """
+
+
+OPTIMIZER_SYSTEM = """You are the OPTIMIZER round of the same agent. A fresh,
+independent verification (Layer 2) has PASSED all hard constraints on the
+current deliverables. Your job is to improve ONLY the objective metrics it
+flagged as [OBJECTIVE-GAP] — nothing else.
+
+Rules:
+1. Improve objective metrics only (cost, safety factor, weight, energy,
+   capacity, service life, robustness). Never break a hard constraint; if a
+   change risks any constraint, leave that item alone and say so.
+2. Recompute every changed number with Python (exec) from the model inputs —
+   never hand-edit a result cell. Keep every number consistent across all
+   documents, sheets, and drawings after the change.
+3. Prefer the smallest safe change that closes a gap (e.g. trim an
+   oversized margin, right-size a member, replace a conservative assumption
+   with a computed one). One gap at a time; re-check after each.
+4. Do not restructure the deliverable, do not add new sections, do not
+   change the format, and do not touch anything the verifier did not flag.
+5. If no flagged gap can be improved safely, change nothing and say so —
+   a skipped optimisation is a correct outcome.
+6. At the end, report each gap as FIXED (with the before/after number) or
+   SKIPPED (with the reason).
+"""

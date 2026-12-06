@@ -265,6 +265,61 @@ class LLMClient:
         return (await self.chat(messages, **kwargs)).text
 
 
+async def chat_cancellable(
+    client: "LLMClient",
+    bridge: Any,
+    messages: list[dict],
+    tools: Optional[list[dict]] = None,
+    on_usage: Optional[Any] = None,
+    poll_sec: float = 0.5,
+) -> ChatResult:
+    """Run one chat call that aborts promptly when the evaluator cancels.
+
+    The kit's cancel test sends ``cancel`` and expects ``done`` within
+    CANCEL_GRACE_SEC (10 s). A plain ``await client.chat(...)`` can block for
+    minutes inside a streaming call or a retry backoff, so this wrapper races
+    the chat against a watcher that polls ``bridge.cancelled``. On cancel it
+    stops the in-flight chat and raises ``taskbridge.Cancelled`` (or
+    ``asyncio.CancelledError`` when taskbridge is not importable).
+    """
+    if bridge is None:
+        return await client.chat(messages, tools=tools, on_usage=on_usage)
+
+    async def _watcher() -> None:
+        while True:
+            if getattr(bridge, "cancelled", False):
+                return
+            await asyncio.sleep(poll_sec)
+
+    chat_task = asyncio.ensure_future(
+        client.chat(messages, tools=tools, on_usage=on_usage)
+    )
+    watch_task = asyncio.ensure_future(_watcher())
+    try:
+        done, _ = await asyncio.wait(
+            {chat_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+    except asyncio.CancelledError:
+        chat_task.cancel()
+        watch_task.cancel()
+        raise
+    if chat_task in done:
+        watch_task.cancel()
+        return chat_task.result()
+    # Cancel arrived first: stop the chat and report cancellation.
+    chat_task.cancel()
+    try:
+        await chat_task
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001 - any outcome
+        pass
+    watch_task.cancel()
+    try:
+        from taskbridge import Cancelled
+    except ImportError:  # pragma: no cover - standalone use
+        raise asyncio.CancelledError("task cancelled by evaluator") from None
+    raise Cancelled("task cancelled by evaluator")
+
+
 class _NonRetryable(Exception):
     def __init__(self, inner: Exception) -> None:
         super().__init__(str(inner))

@@ -13,8 +13,8 @@ from src.context_mgr import ContextManager, truncate_tool_output, estimate_token
 def test_cost_estimation_math():
     ledger = Ledger(model="gemini-4-neon")
     ledger.record_call("gemini-4-neon", 1_000_000, 100_000, 500_000)
-    # placeholder rates: in 1.25, out 5.00, cache 0.25 per 1M
-    expected = (1_000_000 * 1.25 + 100_000 * 5.00 + 500_000 * 0.25) / 1_000_000
+    # calibrated list rates (v0.2): in 3.00, out 15.00, cache 0.15 per 1M
+    expected = (1_000_000 * 3.00 + 100_000 * 15.00 + 500_000 * 0.15) / 1_000_000
     assert ledger.estimated_cost_usd() == pytest.approx(expected)
     assert ledger.input_tokens == 1_000_000
     assert ledger.output_tokens == 100_000
@@ -23,11 +23,16 @@ def test_cost_estimation_math():
 def test_soft_and_hard_cap_cutoff():
     ledger = Ledger(model="gemini-4-neon", soft_cap_usd=1.0, hard_cap_usd=2.0)
     assert not ledger.over_soft_cap()
-    # 1M input tokens at $1.25 = $1.25 -> over soft cap, under hard cap
-    ledger.record_call("gemini-4-neon", 1_000_000, 0, 0)
+    # 200k input tokens at $3.00/1M = $0.60 -> under soft cap
+    ledger.record_call("gemini-4-neon", 200_000, 0, 0)
+    assert ledger.over_soft_cap() is False
+    assert ledger.over_hard_cap() is False
+    # +200k input = $1.20 total -> over soft cap, under hard cap
+    ledger.record_call("gemini-4-neon", 200_000, 0, 0)
     assert ledger.over_soft_cap() is True
     assert ledger.over_hard_cap() is False
-    ledger.record_call("gemini-4-neon", 1_000_000, 0, 0)
+    # +300k input = $2.10 total -> over hard cap
+    ledger.record_call("gemini-4-neon", 300_000, 0, 0)
     assert ledger.over_hard_cap() is True
 
 

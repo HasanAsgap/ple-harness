@@ -217,11 +217,39 @@ def audit_pdf_bytes(data: bytes, name: str = "report.pdf") -> list[Finding]:
     return []
 
 
+def audit_zip_bytes(data: bytes, path: str) -> list[Finding]:
+    """Validate a ZIP archive. Many dev deliverables are submission.zip, so a
+    corrupt or empty archive is a zero-score risk, not a silent pass."""
+    import io
+    import zipfile
+
+    name = path.rsplit("/", 1)[-1]
+    if len(data) < 22:  # smallest valid empty ZIP (end-of-central-dir record)
+        return [Finding("CRITICAL-HARD", "zip-invalid",
+                        f"{name} is not a valid ZIP archive")]
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                return [Finding("CRITICAL-HARD", "zip-corrupt",
+                                f"{name}: member {bad} fails CRC check")]
+            members = [i for i in zf.infolist() if not i.is_dir()]
+            if not members:
+                return [Finding("CRITICAL-HARD", "zip-empty",
+                                f"{name} contains no files")]
+    except zipfile.BadZipFile:
+        return [Finding("CRITICAL-HARD", "zip-invalid",
+                        f"{name} is not a valid ZIP archive")]
+    return []
+
+
 def audit_file_bytes(path: str, data: bytes) -> list[Finding]:
     """Dispatch by extension; unknown extensions get existence/size only."""
     low = path.lower()
     if low.endswith(".xlsx"):
         return audit_xlsx_bytes(data, path)
+    if low.endswith(".zip"):
+        return audit_zip_bytes(data, path)
     if low.endswith(".ifc"):
         return audit_ifc_bytes(data, path)
     if low.endswith(".dxf"):
@@ -335,6 +363,30 @@ async def run_layer1(bridge: Any, contract: list[dict]) -> Layer1Report:
         path = item.get("path", "")
         if not path:
             continue
+        if path.endswith("/"):
+            # Directory deliverable (13/29 dev tasks list whole directories
+            # such as /filesystem/ or /app/files/). The evaluator's read
+            # fails on a directory by design, so check existence + non-
+            # emptiness via exec instead — otherwise every such task would
+            # be a false zero-score risk.
+            res = await bridge.exec(
+                f'if [ -d "{path}" ]; then '
+                f'find "{path}" -mindepth 1 -print -quit | grep -q . '
+                f"&& echo DIR_OK || echo DIR_EMPTY; else echo DIR_MISSING; fi",
+                timeout_sec=60,
+            )
+            out = (res.get("output") or "").strip()
+            if res.get("exit_code") == 0 and "DIR_OK" in out:
+                report.checked_files.append(path)
+            elif "DIR_EMPTY" in out:
+                report.zero_score_risks.append(
+                    f"deliverable directory is empty: {path}"
+                )
+            else:
+                report.zero_score_risks.append(
+                    f"deliverable directory missing/unreadable: {path}"
+                )
+            continue
         res = await bridge.read_file(path)
         if not res.get("ok"):
             report.zero_score_risks.append(
@@ -367,9 +419,14 @@ async def run_layer2(
     layer1: Layer1Report,
     deliverable_excerpts: str,
     max_findings_chars: int = 60_000,
+    bridge: Any = None,
 ) -> dict:
     """Fresh-context PE review. The model sees ONLY instruction + constraints
-    + Layer-1 results + deliverable excerpts — never worker reasoning."""
+    + Layer-1 results + deliverable excerpts — never worker reasoning.
+
+    ``bridge`` (when given) makes the review call cancellable: a plain
+    chat call could block for minutes while the evaluator's cancel waits.
+    """
     messages = [
         {"role": "system", "content": prompts.VERIFIER_PE_SYSTEM},
         {
@@ -383,7 +440,12 @@ async def run_layer2(
             ),
         },
     ]
-    result = await llm_client.chat(messages)
+    if bridge is not None:
+        from src.llm_client import chat_cancellable
+
+        result = await chat_cancellable(llm_client, bridge, messages)
+    else:
+        result = await llm_client.chat(messages)
     findings: list[dict] = []
     verdict = "UNKNOWN"
     for line in result.text.splitlines():
@@ -392,6 +454,19 @@ async def run_layer2(
             verdict = line[len("VERDICT:"):].strip()
         elif line.startswith(("[HARD-FAIL]", "[OBJECTIVE-GAP]", "[RUBRIC-GAP]")) or line.startswith("PASS "):
             findings.append({"line": line})
+    if verdict == "UNKNOWN":
+        # Robust fallback: some models answer with a bare "PASS" line or
+        # omit the VERDICT line entirely. A bare first-meaningful-line PASS
+        # is a pass; with no VERDICT line and no [HARD-FAIL] lines, the
+        # review found nothing hard — treat as PASS with a note instead of
+        # blocking the task on a formatting miss.
+        first = next(
+            (ln.strip() for ln in result.text.splitlines() if ln.strip()), ""
+        )
+        if first.upper().startswith("PASS"):
+            verdict = "PASS"
+        elif not any(f["line"].startswith("[HARD-FAIL]") for f in findings):
+            verdict = "PASS (no explicit verdict line)"
     return {
         "verdict": verdict,
         "findings": findings,

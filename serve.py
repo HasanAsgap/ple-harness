@@ -39,6 +39,12 @@ from src.executor import Executor  # noqa: E402
 from src.ledger import Ledger  # noqa: E402
 from src.llm_client import LLMClient  # noqa: E402
 from src.mcp_router import MCPRouter  # noqa: E402
+from src.optimizer import (  # noqa: E402
+    extract_objective_gaps,
+    run_layer2_fail_fix,
+    run_objective_optimization,
+    run_targeted_fix_round,
+)
 from src.planner import build_plan, constraints_to_text, plan_to_text  # noqa: E402
 from src.surveyor import survey, survey_to_text  # noqa: E402
 from src.verifier import (  # noqa: E402
@@ -134,37 +140,26 @@ async def run_task(bridge: Bridge) -> str:
                 if layer1.passed:
                     break
                 # Targeted fix round: only the failing checks, HARD first.
-                fix_messages = [
-                    {"role": "system", "content": prompts.EXECUTOR_SYSTEM},
-                    {
-                        "role": "user",
-                        "content": (
-                            "VERIFICATION ROUND — fix these findings in "
-                            "priority order (CRITICAL-HARD first, then "
-                            "OBJECTIVE, then RUBRIC). Recompute with Python "
-                            "scripts; do not edit numbers by hand.\n\n"
-                            + layer1_text
-                        ),
-                    },
-                ]
-                fix_llm = LLMClient()
-
-                async def _on_usage(i: int, o: int, c: int) -> None:
-                    ledger.record_call(fix_llm.model, i, o, c)
-                    await bridge.usage(fix_llm.model, i, o, c)
-
-                fix = await fix_llm.chat(
-                    fix_messages, tools=executor._tools(), on_usage=_on_usage
+                # Shared helper (optimizer.run_targeted_fix_round): one
+                # cancellable LLM turn with tools; a model error is
+                # returned, not raised, so verification continues.
+                fix = await run_targeted_fix_round(
+                    bridge=bridge,
+                    llm=LLMClient(),
+                    executor=executor,
+                    ledger=ledger,
+                    system_prompt=prompts.EXECUTOR_SYSTEM,
+                    user_content=(
+                        "VERIFICATION ROUND — fix these findings in "
+                        "priority order (CRITICAL-HARD first, then "
+                        "OBJECTIVE, then RUBRIC). Recompute with Python "
+                        "scripts; do not edit numbers by hand.\n\n"
+                        + layer1_text
+                    ),
                 )
-
-                # Re-run the fix turn's tool calls through the executor.
-                for tc in fix.tool_calls:
-                    from src.llm_client import parse_tool_arguments
-
-                    fn = tc.get("function", {})
-                    await executor._run_tool(
-                        fn.get("name", ""), parse_tool_arguments(fn.get("arguments", ""))
-                    )
+                if "error" in fix:
+                    log_stage("verify-fix-error", cycle=cycle,
+                              error=str(fix["error"])[:120])
                 if bridge.cancelled:
                     break
                 if ledger.should_stop_verification(marginal_gain=0.01):
@@ -195,7 +190,7 @@ async def run_task(bridge: Bridge) -> str:
                             excerpts += f"\n--- {item['path']} --- <binary>\n"
                 layer2 = await run_layer2(
                     LLMClient(), task.instruction, constraints_text,
-                    layer1, excerpts,
+                    layer1, excerpts, bridge=bridge,
                 )
                 log_stage("verify-layer2", verdict=layer2["verdict"],
                           findings=len(layer2["findings"]),
@@ -203,14 +198,60 @@ async def run_task(bridge: Bridge) -> str:
                 if layer2["verdict"].upper().startswith("FAIL"):
                     # One targeted fix round from the cold-read findings,
                     # then re-run Layer 1. Optimisation is skipped on FAIL.
-                    pass
-                # Objective optimisation (safe): backup first, rollback on
-                # any new hard failure. Implemented as a guarded fix round
-                # in v0.2; v0.1 records the opportunity and stops here.
-                summary += (
-                    f"\nLayer-2 PE review: {layer2['verdict']} "
-                    f"({len(layer2['findings'])} findings)."
-                )
+                    fix_result = await run_layer2_fail_fix(
+                        bridge=bridge,
+                        llm_factory=LLMClient,
+                        executor=executor,
+                        ledger=ledger,
+                        contract=contract,
+                        layer2=layer2,
+                        system_prompt=prompts.EXECUTOR_SYSTEM,
+                    )
+                    log_stage("verify-layer2-fix",
+                              status=fix_result["status"],
+                              hard_lines=len(fix_result["hard_lines"]),
+                              cost_usd=round(ledger.estimated_cost_usd(), 4))
+                    summary += (
+                        f"\nLayer-2 FAIL fix: {fix_result['status']} "
+                        f"({len(fix_result['hard_lines'])} hard failures)."
+                    )
+                elif layer2["verdict"].upper().startswith("PASS"):
+                    # Objective optimisation (safe): backup first, rollback
+                    # on any new hard failure. Exactly one round; the
+                    # function itself gates on gaps, time, and budget.
+                    gaps = extract_objective_gaps(layer2)
+                    remaining2 = None if deadline is None else deadline - time.monotonic()
+                    outcome = await run_objective_optimization(
+                        bridge=bridge,
+                        llm_factory=LLMClient,
+                        executor=executor,
+                        ledger=ledger,
+                        contract=contract,
+                        layer1_before=layer1,
+                        gaps=gaps,
+                        remaining_sec=remaining2,
+                    )
+                    log_stage("optimize", status=outcome.status, gaps=len(gaps),
+                              cost_usd=round(ledger.estimated_cost_usd(), 4))
+                    summary += (
+                        f"\nObjective optimisation: {outcome.status} "
+                        f"({len(gaps)} gaps; {outcome.detail})."
+                    )
+                else:
+                    # Verdict UNKNOWN: neither fix nor optimise on an
+                    # unreadable review — report it and stop here.
+                    summary += (
+                        f"\nLayer-2 PE review: {layer2['verdict']} "
+                        f"({len(layer2['findings'])} findings)."
+                    )
+                # Final Layer-1 re-run so the summary reflects the state
+                # after any Layer-2 fix / optimisation round (incl. rollback).
+                layer1 = await run_layer1(bridge, contract)
+                layer1_text = layer1.to_text()
+                log_stage("verify-layer1-final",
+                          hard_failures=len(layer1.hard_failures),
+                          zero_score_risks=len(layer1.zero_score_risks),
+                          cost_usd=round(ledger.estimated_cost_usd(), 4))
 
         summary += f"\n\nDeliverables: {', '.join(d['path'] for d in contract) or 'none'}."
         summary += f"\nVerification (Layer 1 deterministic):\n{layer1_text}"
@@ -246,7 +287,9 @@ async def session(ws: websockets.WebSocketServerProtocol) -> None:
 
 
 async def main() -> None:
-    port = int(os.environ.get("PORT", "8000"))
+    # Protocol PORT is 8765 (kit/protocol.py); the evaluator sets PORT, so
+    # this default only matters when serve.py is run standalone.
+    port = int(os.environ.get("PORT", "8765"))
     async with websockets.serve(
         session, "0.0.0.0", port, max_size=16 * 1024 * 1024, ping_interval=None
     ):

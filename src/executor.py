@@ -27,7 +27,7 @@ from typing import Any, Optional
 
 from .context_mgr import ContextManager, truncate_tool_output
 from .ledger import Ledger
-from .llm_client import parse_tool_arguments
+from .llm_client import chat_cancellable, parse_tool_arguments
 from . import prompts
 
 WRAP_UP_SEC = 240
@@ -181,6 +181,11 @@ class Executor:
         await bridge.exec(f"mkdir -p {SCRATCH_DIR}", timeout_sec=30)
 
         summary = "No deliverable produced yet."
+
+        async def _on_usage(i: int, o: int, c: int) -> None:
+            self.ledger.record_call(self.llm.model, i, o, c)
+            await bridge.usage(self.llm.model, i, o, c)
+
         while self.turns < self.max_turns:
             self.turns += 1
             remaining = None if deadline is None else deadline - time.monotonic()
@@ -227,13 +232,22 @@ class Executor:
 
             messages = self.ctx.build_messages(prompts.EXECUTOR_SYSTEM)
 
-            async def _on_usage(i: int, o: int, c: int) -> None:
-                self.ledger.record_call(self.llm.model, i, o, c)
-                await bridge.usage(self.llm.model, i, o, c)
-
             try:
-                result = await self.llm.chat(messages, tools=self._tools(), on_usage=_on_usage)
-            except Exception:
+                # Cancellable: a plain await here could block for minutes
+                # inside a streaming call while the evaluator's cancel
+                # waits; chat_cancellable aborts within ~0.5 s. Cancelled
+                # must re-raise (it is an Exception subclass) — swallowing
+                # it would let the pipeline continue into verification
+                # after a cancel.
+                result = await chat_cancellable(
+                    self.llm, bridge, messages, tools=self._tools(),
+                    on_usage=_on_usage,
+                )
+            except Exception as exc:
+                from taskbridge import Cancelled
+
+                if isinstance(exc, Cancelled):
+                    raise
                 # Model error (incl. non-retryable 400): keep the draft, stop.
                 break
 
@@ -279,6 +293,41 @@ class Executor:
                     break
             # Yield so the cancel pump and usage frames are processed promptly.
             await asyncio.sleep(0)
+
+        # Wrap-up summary call: one final text-only chat (no tools) so the
+        # final_message is a real summary for the rubric judge, not the last
+        # tool-call echo. Only when >120 s remain (the call itself is
+        # cancellable, so a deadline cancel still aborts it promptly).
+        # Any failure keeps the previous summary.
+        if not bridge.cancelled:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is None or remaining > 120:
+                try:
+                    wrap_messages = self.ctx.build_messages(prompts.EXECUTOR_SYSTEM)
+                    wrap_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "WRAP-UP: the work is done. Reply with a concise "
+                                "final summary for the grader: what was delivered "
+                                "(file paths), the key computed results with "
+                                "numbers and units, and which hard constraints "
+                                "were verified. No tools. Keep it under 800 words."
+                            ),
+                        }
+                    )
+                    wrap = await chat_cancellable(
+                        self.llm, bridge, wrap_messages, tools=None,
+                        on_usage=_on_usage,
+                    )
+                    if wrap.text.strip():
+                        summary = wrap.text.strip()[:4000]
+                except Exception as exc:
+                    from taskbridge import Cancelled
+
+                    if isinstance(exc, Cancelled):
+                        raise
+                    pass  # keep the previous summary
 
         return {
             "summary": summary,
